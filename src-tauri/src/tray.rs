@@ -28,6 +28,9 @@ use crate::provider_kind::ProviderKind;
 use crate::services::usage_cache::UsageCache;
 use crate::store::AppState;
 
+#[cfg(any(target_os = "macos", test))]
+use crate::settings::MenuBarQuotaMode;
+
 const TEMPLATE_TYPE_OFFICIAL_SUBSCRIPTION: &str = "official_subscription";
 const TEMPLATE_TYPE_GITHUB_COPILOT: &str = "github_copilot";
 /// Copilot 用量结果的单位（`commands::provider` 的 `COPILOT_UNIT_PREMIUM`）：Credits（接口里仍叫 premium_interactions）。
@@ -3025,6 +3028,8 @@ fn build_menu_model(
 struct TrayModel {
     entries: Vec<TrayEntry>,
     status: MenuStatus,
+    #[cfg(target_os = "macos")]
+    menu_bar_title: Option<String>,
 }
 
 fn collect_snapshots(
@@ -3100,7 +3105,12 @@ fn collect_model(app_state: &AppState, texts: &TrayTexts) -> Result<TrayModel, A
         crate::lightweight::is_lightweight_mode(),
         chrono::Local::now(),
     );
-    Ok(TrayModel { entries, status })
+    Ok(TrayModel {
+        entries,
+        status,
+        #[cfg(target_os = "macos")]
+        menu_bar_title: menu_bar_quota_title(&snapshots, texts.quota_used),
+    })
 }
 
 /// 退出会让它们断开的情况：路由服务在跑，且有应用在路由 / 聚合模式（含 Claude Desktop；和
@@ -3505,18 +3515,134 @@ pub fn create_tray_menu(
     crate::tray_compat::remember_native_menu(&menu);
 
     *TRAY_SECTION_SUBMENUS.lock_recover() = handles;
+    #[cfg(target_os = "macos")]
+    apply_menu_bar_quota_title(app, model.menu_bar_title);
     update_problem_indicator(app, &texts, &model.status.problems);
     *LAST_STATUS.lock_recover() = model.status;
     Ok(menu)
 }
 
-/// 不挂原生菜单的平台（点图标出托盘面板）：只更新图标圆点、悬停提示和状态记账。
+/// 不挂原生菜单的平台（点图标出托盘面板）：更新图标、额度标题、悬停提示和状态记账。
 pub fn sync_tray_status(app: &tauri::AppHandle, app_state: &AppState) -> Result<(), AppError> {
     let texts = TrayTexts::current();
-    let (_, status) = collect_status(app_state, &texts)?;
+    let (_snapshots, status) = collect_status(app_state, &texts)?;
+    #[cfg(target_os = "macos")]
+    apply_menu_bar_quota_title(app, menu_bar_quota_title(&_snapshots, texts.quota_used));
     update_problem_indicator(app, &texts, &status.problems);
     *LAST_STATUS.lock_recover() = status;
     Ok(())
+}
+
+// ─── macOS 菜单栏额度 ────────────────────────────────────────────────────────
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_menu_bar_quota_settings(
+    app: &tauri::AppHandle,
+    previous: &crate::settings::AppSettings,
+) {
+    let current = crate::settings::get_settings();
+    let source_changed = current.menu_bar_quota_app != previous.menu_bar_quota_app
+        || (previous.menu_bar_quota_mode == MenuBarQuotaMode::Off
+            && current.menu_bar_quota_mode != MenuBarQuotaMode::Off);
+    if source_changed && current.menu_bar_quota_mode != MenuBarQuotaMode::Off {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            refresh_menu_bar_quota(&app).await;
+        });
+    } else if current.menu_bar_quota_mode != previous.menu_bar_quota_mode
+        || current.quota_display != previous.quota_display
+    {
+        schedule_tray_refresh(app);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn apply_menu_bar_quota_settings(
+    _: &tauri::AppHandle,
+    _: &crate::settings::AppSettings,
+) {
+}
+
+#[cfg(target_os = "macos")]
+fn menu_bar_quota_title(snapshots: &[AppSnapshot], shows_used: bool) -> Option<String> {
+    let settings = crate::settings::get_settings();
+    let source = settings.menu_bar_quota_app.as_deref();
+    let quotas = snapshots
+        .iter()
+        .filter(|snapshot| source.is_none_or(|id| snapshot.app.as_str() == id))
+        .filter_map(|snapshot| {
+            let QuotaView::Lines { lines, .. } = snapshot.quota.as_ref()? else {
+                return None;
+            };
+            Some((snapshot.app.display_name(), lines.as_slice()))
+        });
+    format_menu_bar_quota_title(
+        quotas,
+        settings.menu_bar_quota_mode,
+        shows_used,
+        source.is_none(),
+        chrono::Utc::now(),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_menu_bar_quota_title<'a>(
+    quotas: impl IntoIterator<Item = (&'a str, &'a [QuotaLine])>,
+    mode: MenuBarQuotaMode,
+    shows_used: bool,
+    label_app: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let window_seconds = match mode {
+        MenuBarQuotaMode::Off => return None,
+        MenuBarQuotaMode::Auto => None,
+        MenuBarQuotaMode::Session => Some(FIVE_HOUR_SECS),
+        MenuBarQuotaMode::Weekly => Some(SEVEN_DAY_SECS),
+    };
+    let (app, label, left) = quotas
+        .into_iter()
+        .flat_map(|(app, lines)| lines.iter().map(move |line| (app, line)))
+        .filter_map(|(app, line)| {
+            if window_seconds.is_some_and(|seconds| line.window_seconds != Some(seconds)) {
+                return None;
+            }
+            let reset_passed = line
+                .resets_at
+                .as_deref()
+                .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
+                .is_some_and(|reset| reset.with_timezone(&chrono::Utc) <= now);
+            let left = line.left.filter(|left| left.is_finite())?.clamp(0.0, 100.0);
+            (!reset_passed).then_some((app, line.short_label, left))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))?;
+    let percent = if shows_used { 100.0 - left } else { left };
+    let quota = match label {
+        Some(label) => format!("{label} {percent:.0}%"),
+        None => format!("{percent:.0}%"),
+    };
+    Some(if label_app {
+        format!("{app} {quota}")
+    } else {
+        quota
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn apply_menu_bar_quota_title(app: &tauri::AppHandle, title: Option<String>) {
+    static LAST_TITLE: Mutex<Option<String>> = Mutex::new(None);
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Err(error) = tray.with_inner_tray_icon(move |tray| {
+        let mut previous = LAST_TITLE.lock_recover();
+        if *previous != title {
+            // tray-icon 0.21 在 macOS 收到 None 时不会清除已有的按钮标题。
+            tray.set_title(Some(title.as_deref().unwrap_or("")));
+            *previous = title;
+        }
+    }) {
+        log::debug!("[Tray] 更新菜单栏额度失败: {error}");
+    }
 }
 
 // ─── 图标圆点和悬停提示 ───────────────────────────────────────────────────────
@@ -3704,8 +3830,15 @@ fn update_tray_usage_labels(app: &tauri::AppHandle) {
     #[cfg(not(target_os = "linux"))]
     {
         crate::tray_panel::notify_changed(app);
-        // 出面板时托盘上没挂原生菜单，没有标题要改
-        if !crate::tray_panel::uses_native_menu() {
+        let native = crate::tray_panel::uses_native_menu();
+        #[cfg(target_os = "macos")]
+        let has_menu_bar_quota =
+            crate::settings::get_settings().menu_bar_quota_mode != MenuBarQuotaMode::Off;
+        #[cfg(not(target_os = "macos"))]
+        let has_menu_bar_quota = false;
+        if !native && !has_menu_bar_quota {
+            #[cfg(target_os = "macos")]
+            apply_menu_bar_quota_title(app, None);
             return;
         }
         let Some(app_state) = app.try_state::<AppState>() else {
@@ -3715,6 +3848,11 @@ fn update_tray_usage_labels(app: &tauri::AppHandle) {
         let Ok((snapshots, _)) = collect_snapshots(app_state.inner(), &texts) else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        apply_menu_bar_quota_title(app, menu_bar_quota_title(&snapshots, texts.quota_used));
+        if !native {
+            return;
+        }
         // 先拷出句柄再改标题：`set_text` 要回主线程执行，不能拿着锁等。
         let handles = TRAY_SECTION_SUBMENUS.lock_recover().clone();
         for snapshot in &snapshots {
@@ -4395,10 +4533,34 @@ pub fn schedule_tray_refresh(app: &tauri::AppHandle) {
 /// 未保存开关时与卡片一致默认启用。Antigravity 绑号的官方卡按 `AGY_TRAY_QUOTA_REUSE`
 /// 问 agy（只有 agy 现在登着的号会真的查，别的号读最后一次查到的）。
 pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
+    refresh_tray_usage(app, false).await;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn start_menu_bar_quota_refresh(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut refresh = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            refresh.tick().await;
+            refresh_menu_bar_quota(&app).await;
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+async fn refresh_menu_bar_quota(app: &tauri::AppHandle) {
+    if crate::settings::get_settings().menu_bar_quota_mode != MenuBarQuotaMode::Off {
+        schedule_tray_refresh(app);
+        refresh_tray_usage(app, true).await;
+    }
+}
+
+async fn refresh_tray_usage(app: &tauri::AppHandle, background: bool) {
     use crate::commands::CopilotAuthState;
     use futures::future::join_all;
 
-    {
+    if !background {
         let mut guard = LAST_TRAY_USAGE_REFRESH.lock_recover();
         let now = std::time::Instant::now();
         if let Some(last) = *guard {
@@ -4421,6 +4583,14 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
     let mut usage_futures = Vec::new();
 
     for app_type in &shown_tray_apps(&settings) {
+        if background
+            && settings
+                .menu_bar_quota_app
+                .as_deref()
+                .is_some_and(|id| app_type.as_str() != id)
+        {
+            continue;
+        }
         if !has_current_provider(app_type) {
             continue;
         }
@@ -4455,6 +4625,30 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
         if let Some(source) = tray_usage_source(app_type, &current)
             .filter(|source| auto_refresh_allowed(source, &current, official_manual_only))
         {
+            // 菜单栏轮询只运行允许自动查询的第三方脚本，并检查其配置的间隔。
+            if background && !queries_official_account(&source, &current) {
+                let minutes = current
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.usage_script.as_ref())
+                    .and_then(|script| script.auto_query_interval)
+                    .unwrap_or(0);
+                let last_query =
+                    app_state
+                        .usage_cache
+                        .with_script(app_type, &current_id, |_, queried_at| queried_at);
+                if minutes == 0
+                    || last_query.is_some_and(|at| {
+                        (chrono::Utc::now()
+                            .timestamp_millis()
+                            .saturating_sub(at)
+                            .max(0) as u64)
+                            < minutes.saturating_mul(60_000)
+                    })
+                {
+                    continue;
+                }
+            }
             let app_clone = app.clone();
             let state = app.state::<AppState>();
             let copilot_state = app.state::<CopilotAuthState>();

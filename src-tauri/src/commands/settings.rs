@@ -505,6 +505,7 @@ pub async fn save_settings(
         // 换了版本或目录也要重建。
         crate::tray::refresh_tray_menu(&app);
     }
+    crate::tray::apply_menu_bar_quota_settings(&app, &existing);
 
     // 关闭自动更新时立即释放内存里已下载的安装包字节，避免几十 MB 常驻进程。
     if auto_update_disabled {

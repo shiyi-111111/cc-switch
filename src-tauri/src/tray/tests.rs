@@ -19,6 +19,61 @@ fn now() -> chrono::DateTime<chrono::Local> {
 }
 
 #[test]
+fn menu_bar_quota_selects_an_available_window_and_uses_display_preference() {
+    let texts = en();
+    let mut expired = tier_line(&texts, "5-hour", "5h", 99.0, None, Some(FIVE_HOUR_SECS));
+    expired.resets_at = Some("2026-09-01T00:00:00Z".to_owned());
+    let codex = [
+        expired,
+        tier_line(&texts, "5-hour", "5h", 18.0, None, Some(FIVE_HOUR_SECS)),
+        tier_line(&texts, "Weekly", "7d", 58.0, None, Some(SEVEN_DAY_SECS)),
+    ];
+    let claude = [tier_line(
+        &texts,
+        "5-hour",
+        "5h",
+        30.0,
+        None,
+        Some(FIVE_HOUR_SECS),
+    )];
+    let now = "2026-09-02T00:00:00Z".parse().unwrap();
+    let quotas = [("Codex", codex.as_slice()), ("Claude", claude.as_slice())];
+    assert_eq!(
+        format_menu_bar_quota_title(quotas, MenuBarQuotaMode::Auto, false, true, now).as_deref(),
+        Some("Codex 7d 42%"),
+    );
+    assert_eq!(
+        format_menu_bar_quota_title(quotas, MenuBarQuotaMode::Session, true, true, now).as_deref(),
+        Some("Claude 5h 30%"),
+    );
+    assert_eq!(
+        format_menu_bar_quota_title(
+            [("Codex", codex.as_slice())],
+            MenuBarQuotaMode::Weekly,
+            true,
+            false,
+            now,
+        )
+        .as_deref(),
+        Some("7d 58%"),
+    );
+    assert_eq!(
+        format_menu_bar_quota_title(
+            [("Claude", claude.as_slice())],
+            MenuBarQuotaMode::Weekly,
+            false,
+            false,
+            now,
+        ),
+        None,
+    );
+    assert_eq!(
+        format_menu_bar_quota_title(quotas, MenuBarQuotaMode::Off, false, true, now),
+        None,
+    );
+}
+
+#[test]
 #[serial_test::serial]
 fn tray_shows_native_and_locally_bound_official_cards() {
     let _home = crate::test_support::TestHome::new();

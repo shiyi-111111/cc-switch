@@ -525,6 +525,23 @@ pub struct UsageDisplaySettings {
 /// 由 `tray::tests::languages_match_shared_fixture` 生成的 `tests/config/languages.json` 比对。
 pub(crate) const LANGUAGES: &[&str] = &["zh", "zh-TW", "en", "de", "ja", "ko", "ru", "tr"];
 
+/// macOS 菜单栏的额度窗口选择。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MenuBarQuotaMode {
+    #[default]
+    Off,
+    Auto,
+    Session,
+    Weekly,
+}
+
+impl MenuBarQuotaMode {
+    fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
 /// 应用设置结构
 ///
 /// 存储设备级别设置，保存在本地 `~/.cc-switch/settings.json`，不随数据库同步。
@@ -692,6 +709,12 @@ pub struct AppSettings {
     /// 授权中心和托盘一起变；余额、Credits、重置次数不受影响（#8024）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_display: Option<String>,
+    /// 在 macOS 菜单栏图标旁显示的额度窗口，默认关闭。
+    #[serde(default, skip_serializing_if = "MenuBarQuotaMode::is_off")]
+    pub menu_bar_quota_mode: MenuBarQuotaMode,
+    /// 不指定应用时，从托盘可见应用中选择额度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_bar_quota_app: Option<String>,
     /// 额度消耗节奏显示范围（`"all"` / `"tray"` / `"main"` / `"off"`，缺省为 `"all"`）。
     /// 分别控制主界面（卡片、明细弹窗、授权中心）与托盘面板是否展示时间进度提示（#10674）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -936,6 +959,8 @@ impl Default for AppSettings {
             qoder_edition: None,
             workbuddy_edition: None,
             quota_display: None,
+            menu_bar_quota_mode: MenuBarQuotaMode::Off,
+            menu_bar_quota_app: None,
             quota_pace_display: None,
             official_quota_manual_only: false,
             visible_apps: None,
@@ -1181,6 +1206,12 @@ impl AppSettings {
             .map(|s| s.trim())
             .filter(|s| matches!(*s, "left" | "used"))
             .map(|s| s.to_string());
+
+        self.menu_bar_quota_app = self
+            .menu_bar_quota_app
+            .as_deref()
+            .and_then(|id| id.parse::<AppType>().ok())
+            .map(|app| app.as_str().to_owned());
 
         self.quota_pace_display = self
             .quota_pace_display

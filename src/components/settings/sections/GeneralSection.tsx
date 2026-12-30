@@ -1,6 +1,13 @@
 import { useTranslation } from "react-i18next";
 import { ChevronRight, Monitor, Moon, Sun } from "lucide-react";
 import type { SettingsFormState } from "@/hooks/useSettings";
+import {
+  APP_ICON_MAP,
+  orderAppIds,
+  resolveVisibleApps,
+} from "@/config/appConfig";
+import { APP_SPECS } from "@/config/appSpecs";
+import type { AppId } from "@/lib/api/types";
 import { LANGUAGES, type Language } from "@/i18n/languages";
 import { useTheme } from "@/components/theme-provider";
 import { SegmentedControl } from "@/components/ui/segmented-control";
@@ -49,6 +56,13 @@ export function GeneralSection({
   const { theme, setTheme } = useTheme();
   const { density, zoom } = useInterfacePrefs();
   const skipDesktopRestartConfirm = useSkipDesktopRestartConfirm();
+  const menuBarQuotaMode = settings.menuBarQuotaMode ?? "off";
+  const visibleApps = resolveVisibleApps(settings);
+  const menuBarApps = orderAppIds(settings.appOrder).filter(
+    (app) =>
+      (!APP_SPECS[app].additive && visibleApps[app]) ||
+      app === settings.menuBarQuotaApp,
+  );
 
   return (
     <>
@@ -134,6 +148,87 @@ export function GeneralSection({
               />
             }
           />
+          {isMac() && (
+            <>
+              <SettingsRow
+                label={t("settings.general.menuBarQuota")}
+                help={{
+                  title: t("settings.general.menuBarQuota"),
+                  body: t("settings.general.menuBarQuotaHelp"),
+                }}
+                control={
+                  <Select
+                    value={menuBarQuotaMode}
+                    onValueChange={(value) =>
+                      void onAutoSave({
+                        menuBarQuotaMode: value as NonNullable<
+                          SettingsFormState["menuBarQuotaMode"]
+                        >,
+                      })
+                    }
+                  >
+                    <SelectTrigger
+                      className="w-[160px]"
+                      aria-label={t("settings.general.menuBarQuota")}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="off">
+                        {t("settings.general.quotaPaceDisplayOff")}
+                      </SelectItem>
+                      <SelectItem value="auto">
+                        {t("settings.general.menuBarQuotaAuto")}
+                      </SelectItem>
+                      <SelectItem value="session">
+                        {t("settings.general.menuBarQuotaSession")}
+                      </SelectItem>
+                      <SelectItem value="weekly">
+                        {t("settings.general.menuBarQuotaWeekly")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                }
+              />
+              {menuBarQuotaMode !== "off" && (
+                <SettingsRow
+                  label={t("settings.general.menuBarQuotaApp")}
+                  control={
+                    <Select
+                      value={settings.menuBarQuotaApp ?? "all"}
+                      onValueChange={(value) =>
+                        void onAutoSave({
+                          menuBarQuotaApp:
+                            value === "all" ? undefined : (value as AppId),
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        className="w-[160px]"
+                        aria-label={t("settings.general.menuBarQuotaApp")}
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">
+                          {t("settings.general.menuBarQuotaAllApps")}
+                        </SelectItem>
+                        {menuBarApps.map((app) => (
+                          <SelectItem
+                            key={app}
+                            value={app}
+                            disabled={!visibleApps[app]}
+                          >
+                            {APP_ICON_MAP[app].label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  }
+                />
+              )}
+            </>
+          )}
           <SettingsRow
             label={t("settings.general.quotaPaceDisplay")}
             help={{
