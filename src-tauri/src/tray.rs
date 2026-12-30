@@ -4539,7 +4539,7 @@ pub(crate) fn start_menu_bar_quota_refresh(app: tauri::AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-async fn refresh_menu_bar_quota(app: &tauri::AppHandle) {
+pub(crate) async fn refresh_menu_bar_quota(app: &tauri::AppHandle) {
     if crate::settings::get_settings().menu_bar_quota_mode != MenuBarQuotaMode::Off {
         schedule_tray_refresh(app);
         refresh_tray_usage(app, true).await;

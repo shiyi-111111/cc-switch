@@ -1297,6 +1297,18 @@ pub fn run() {
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                crate::proxy::http_client::watch_system_proxy_changes(move || {
+                    let _ = handle.emit("system-proxy-changed", ());
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::tray::refresh_menu_bar_quota(&handle).await;
+                    });
+                });
+            }
+
             // 自动更新：开关打开时后台定时检查并下载新版本（装不装由用户确认）
             crate::app_update::spawn_background_loop(app.handle().clone());
 

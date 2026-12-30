@@ -11,7 +11,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "@/lib/toast";
 import { invoke } from "@tauri-apps/api/core";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryFilters } from "@tanstack/react-query";
 import {
   ExternalLink,
   KeyRound,
@@ -28,6 +28,7 @@ import {
   invalidateAgyLoginCaches,
   invalidateClaudeOfficialLoginCaches,
   invalidateGrokCliLoginCaches,
+  subscriptionKeys,
 } from "@/lib/query/subscription";
 import { providersQueryOptions, useProvidersQuery } from "@/lib/query/queries";
 import { useSettingsQuery } from "@/lib/query/settings";
@@ -261,6 +262,22 @@ function App() {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const { hasUpdate } = useUpdate();
+  useTauriEvent("system-proxy-changed", async () => {
+    const failed: QueryFilters = {
+      type: "active",
+      predicate: (query) => query.state.status === "error",
+    };
+    await Promise.all([
+      queryClient.refetchQueries({
+        ...failed,
+        queryKey: ["codex_oauth", "quota"],
+      }),
+      queryClient.refetchQueries({
+        ...failed,
+        queryKey: subscriptionKeys.quota("codex"),
+      }),
+    ]);
+  });
 
   const [activeApp, setActiveApp] = useState<AppId>(getInitialApp);
   const sharedFeatureApp = sharedFeatureAppOf(activeApp);

@@ -181,8 +181,7 @@ pub fn apply_proxy(proxy_url: Option<&str>) -> Result<(), String> {
 
 /// 按当前系统代理状态新建的候选客户端，不改动全局客户端
 ///
-/// reqwest 只在构建客户端时解析一次系统代理：系统代理在应用运行期间退出或更换端口，
-/// 全局客户端不会感知，之后每个请求都往旧端口建连接、立刻被拒，直到重启应用。
+/// reqwest 只在构建客户端时解析一次系统代理；旧客户端仍会尝试连接它原先的代理端口。
 /// 连接被拒的请求可以用这里的候选客户端重试一次，成功后再用
 /// [`adopt_system_proxy_candidate`] 替换全局客户端。
 ///
@@ -204,20 +203,87 @@ pub(crate) fn system_proxy_candidate() -> Option<(Client, u64)> {
 ///
 /// 候选新建后全局代际已变（别的请求先替换了，或用户改了代理设置）就放弃：
 /// 全局客户端已经更新，再替换只会白白丢掉它的连接池。
-pub(crate) fn adopt_system_proxy_candidate(candidate: Client, generation: u64) {
+pub(crate) fn adopt_system_proxy_candidate(candidate: Client, generation: u64) -> bool {
     let Ok(mut state) = PROXY_STATE.write() else {
         log::warn!("[GlobalProxy] [GP-010] Failed to adopt system-proxy client: lock poisoned");
-        return;
+        return false;
     };
     if state.generation != generation {
-        return;
+        return false;
     }
     state.client = Some(candidate);
     state.generation = generation.wrapping_add(1);
     state.no_redirect = None;
     state.https_only = None;
     drop(state);
-    log::info!("[GlobalProxy] [GP-011] System proxy changed, rebuilt client for the current one");
+    log::info!("[GlobalProxy] [GP-011] Rebuilt client using current system proxy settings");
+    true
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn refresh_system_proxy() -> bool {
+    while let Some((client, generation)) = system_proxy_candidate() {
+        if adopt_system_proxy_candidate(client, generation) {
+            return true;
+        }
+        // 另一处刷新或设置保存抢先更新了客户端，按最新状态再检查一次。
+    }
+    false
+}
+
+/// 在独立的 run loop 上收系统代理通知，换掉连接池后再通知调用方。
+#[cfg(target_os = "macos")]
+pub(crate) fn watch_system_proxy_changes(on_change: impl FnMut() + Send + 'static) {
+    let thread = std::thread::Builder::new()
+        .name("system-proxy-monitor".to_owned())
+        .spawn(move || {
+            if let Err(error) = run_system_proxy_monitor(on_change) {
+                log::warn!("[GlobalProxy] System proxy monitor stopped: {error}");
+            }
+        });
+    if let Err(error) = thread {
+        log::warn!("[GlobalProxy] Could not start system proxy monitor: {error}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_system_proxy_monitor<F: FnMut()>(on_change: F) -> Result<(), &'static str> {
+    use system_configuration::core_foundation::{
+        array::CFArray,
+        runloop::{kCFRunLoopDefaultMode, CFRunLoop},
+        string::CFString,
+    };
+    use system_configuration::dynamic_store::{
+        SCDynamicStoreBuilder, SCDynamicStoreCallBackContext,
+    };
+
+    let store = SCDynamicStoreBuilder::new("CC Switch system proxy monitor")
+        .callback_context(SCDynamicStoreCallBackContext {
+            callout: |_, _, on_change: &mut F| {
+                if refresh_system_proxy() {
+                    on_change();
+                }
+            },
+            info: on_change,
+        })
+        .build()
+        .ok_or("could not open the System Configuration store")?;
+    // SCDynamicStoreKeyCreateProxies 返回的当前生效代理配置键。
+    let keys = CFArray::from_CFTypes(&[CFString::from("State:/Network/Global/Proxies")]);
+    let patterns = CFArray::<CFString>::from_CFTypes(&[]);
+    if !store.set_notification_keys(&keys, &patterns) {
+        return Err("could not subscribe to proxy changes");
+    }
+    let source = store
+        .create_run_loop_source()
+        .ok_or("could not create a notification source")?;
+    // SAFETY: kCFRunLoopDefaultMode is a system-owned run loop mode.
+    CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopDefaultMode });
+    // 覆盖初始化客户端到注册通知之间发生的代理变更。
+    refresh_system_proxy();
+    log::debug!("[GlobalProxy] Watching macOS system proxy settings");
+    CFRunLoop::run_current();
+    Ok(())
 }
 
 /// 全局客户端的代际，每次替换递增
@@ -1114,6 +1180,68 @@ mod tests {
 
         // 显式代理由用户管理：新建客户端只会得到同样的配置，没有候选可言
         assert!(system_proxy_candidate().is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_system_proxy_refresh_replaces_connection_pools_without_changing_explicit_proxy() {
+        let env = test_support::SystemProxyEnv::enter();
+        let upstream = spawn_ok_server();
+        let offline_proxy = "http://127.0.0.1:1";
+        env.set(Some(offline_proxy));
+        apply_proxy(None).unwrap();
+        no_redirect().unwrap();
+        https_only().unwrap();
+        assert!(get()
+            .get(&upstream)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .is_err());
+
+        env.set(None);
+        assert!(refresh_system_proxy());
+        {
+            let state = PROXY_STATE.read().unwrap();
+            assert!(state.proxy_url.is_none());
+            assert!(state.no_redirect.is_none());
+            assert!(state.https_only.is_none());
+        }
+        assert_eq!(
+            get()
+                .get(&upstream)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        let new_proxy = spawn_ok_server();
+        env.set(Some(&new_proxy));
+        assert!(refresh_system_proxy());
+        // .invalid 只能由新代理的本地测试服务响应，避免把走代理误判为直连成功。
+        assert_eq!(
+            no_redirect()
+                .unwrap()
+                .get("http://proxy-test.invalid")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        apply_proxy(Some(offline_proxy)).unwrap();
+        let generation_before = generation();
+        env.set(None);
+        assert!(!refresh_system_proxy());
+        assert_eq!(generation(), generation_before);
+        assert_eq!(get_current_proxy_url().as_deref(), Some(offline_proxy));
     }
 
     /// 候选客户端重试成功后替换全局客户端，之后所有调用方都不再经过期的代理
