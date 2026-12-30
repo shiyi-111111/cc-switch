@@ -37,38 +37,26 @@ fn menu_bar_quota_selects_an_available_window_and_uses_display_preference() {
         Some(FIVE_HOUR_SECS),
     )];
     let now = "2026-09-02T00:00:00Z".parse().unwrap();
-    let quotas = [("Codex", codex.as_slice()), ("Claude", claude.as_slice())];
+    let quotas = codex.iter().chain(&claude);
     assert_eq!(
-        format_menu_bar_quota_title(quotas, MenuBarQuotaMode::Auto, false, true, now).as_deref(),
-        Some("Codex 7d 42%"),
+        format_menu_bar_quota_title(quotas.clone(), MenuBarQuotaMode::Auto, false, now).as_deref(),
+        Some("42%"),
     );
     assert_eq!(
-        format_menu_bar_quota_title(quotas, MenuBarQuotaMode::Session, true, true, now).as_deref(),
-        Some("Claude 5h 30%"),
+        format_menu_bar_quota_title(quotas.clone(), MenuBarQuotaMode::Session, true, now)
+            .as_deref(),
+        Some("30%"),
     );
     assert_eq!(
-        format_menu_bar_quota_title(
-            [("Codex", codex.as_slice())],
-            MenuBarQuotaMode::Weekly,
-            true,
-            false,
-            now,
-        )
-        .as_deref(),
-        Some("7d 58%"),
+        format_menu_bar_quota_title(&codex, MenuBarQuotaMode::Weekly, true, now).as_deref(),
+        Some("58%"),
     );
     assert_eq!(
-        format_menu_bar_quota_title(
-            [("Claude", claude.as_slice())],
-            MenuBarQuotaMode::Weekly,
-            false,
-            false,
-            now,
-        ),
+        format_menu_bar_quota_title(&claude, MenuBarQuotaMode::Weekly, false, now),
         None,
     );
     assert_eq!(
-        format_menu_bar_quota_title(quotas, MenuBarQuotaMode::Off, false, true, now),
+        format_menu_bar_quota_title(quotas, MenuBarQuotaMode::Off, false, now),
         None,
     );
 }

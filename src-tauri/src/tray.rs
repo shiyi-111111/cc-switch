@@ -3567,30 +3567,29 @@ pub(crate) fn apply_menu_bar_quota_settings(
 fn menu_bar_quota_title(snapshots: &[AppSnapshot], shows_used: bool) -> Option<String> {
     let settings = crate::settings::get_settings();
     let source = settings.menu_bar_quota_app.as_deref();
-    let quotas = snapshots
+    let lines = snapshots
         .iter()
         .filter(|snapshot| source.is_none_or(|id| snapshot.app.as_str() == id))
         .filter_map(|snapshot| {
             let QuotaView::Lines { lines, .. } = snapshot.quota.as_ref()? else {
                 return None;
             };
-            Some((snapshot.app.display_name(), lines.as_slice()))
-        });
+            Some(lines.as_slice())
+        })
+        .flatten();
     format_menu_bar_quota_title(
-        quotas,
+        lines,
         settings.menu_bar_quota_mode,
         shows_used,
-        source.is_none(),
         chrono::Utc::now(),
     )
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn format_menu_bar_quota_title<'a>(
-    quotas: impl IntoIterator<Item = (&'a str, &'a [QuotaLine])>,
+    lines: impl IntoIterator<Item = &'a QuotaLine>,
     mode: MenuBarQuotaMode,
     shows_used: bool,
-    label_app: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<String> {
     let window_seconds = match mode {
@@ -3599,10 +3598,9 @@ fn format_menu_bar_quota_title<'a>(
         MenuBarQuotaMode::Session => Some(FIVE_HOUR_SECS),
         MenuBarQuotaMode::Weekly => Some(SEVEN_DAY_SECS),
     };
-    let (app, label, left) = quotas
+    let left = lines
         .into_iter()
-        .flat_map(|(app, lines)| lines.iter().map(move |line| (app, line)))
-        .filter_map(|(app, line)| {
+        .filter_map(|line| {
             if window_seconds.is_some_and(|seconds| line.window_seconds != Some(seconds)) {
                 return None;
             }
@@ -3612,19 +3610,11 @@ fn format_menu_bar_quota_title<'a>(
                 .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
                 .is_some_and(|reset| reset.with_timezone(&chrono::Utc) <= now);
             let left = line.left.filter(|left| left.is_finite())?.clamp(0.0, 100.0);
-            (!reset_passed).then_some((app, line.short_label, left))
+            (!reset_passed).then_some(left)
         })
-        .min_by(|a, b| a.2.total_cmp(&b.2))?;
+        .min_by(f64::total_cmp)?;
     let percent = if shows_used { 100.0 - left } else { left };
-    let quota = match label {
-        Some(label) => format!("{label} {percent:.0}%"),
-        None => format!("{percent:.0}%"),
-    };
-    Some(if label_app {
-        format!("{app} {quota}")
-    } else {
-        quota
-    })
+    Some(format!("{percent:.0}%"))
 }
 
 #[cfg(target_os = "macos")]
